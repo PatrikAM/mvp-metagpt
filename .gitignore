@@ -1,0 +1,31 @@
+# --- secrets / konfigurace s API klíčem ---
+# metagpt_gemini.env obsahuje API klíč v plaintextu — nikdy necommitovat
+metagpt_gemini.env
+
+# zálohy konfigurace MetaGPT vytvořené setup skriptem obsahují staré klíče
+*.env.bak
+
+# --- Python ---
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+
+# --- MetaGPT run artifacts (vznikají v cwd při generování) ---
+workspace/
+metagpt/
+meta/
+*.log
+licenses/
+
+# --- IDE / OS ---
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+logs/
