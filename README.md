@@ -112,6 +112,37 @@ The script:
 | `bash setup_metagpt_gemini.sh --test` | Runs a small generation at the end (consumes free-tier quota) |
 | `bash setup_metagpt_gemini.sh --no-throttle` | Skips throttle installation |
 
+## Token usage log
+
+The throttler records every (non-streamed) LLM response to
+`~/.metagpt/gemini_usage.jsonl` — one JSON line per call, surviving across runs:
+
+```json
+{"date": "2026-11-25", "ts": "...", "model": "gemini-3.5-flash-lite",
+ "prompt_tokens": 1234, "completion_tokens": 567, "total_tokens": 1801,
+ "requests_today": 3, "tokens_today": 5400}
+```
+
+Quick views:
+
+```bash
+tail -5 ~/.metagpt/gemini_usage.jsonl                                    # last calls
+awk -F'"requests_today": ' '{print $2}' <(tail -1 ...)                    # meh — better:
+tail -1 ~/.metagpt/gemini_usage.jsonl | python3 -c 'import json,sys; d=json.load(sys.stdin); print("requests today:", d["requests_today"], "| tokens today:", d["tokens_today"])'
+```
+
+On top of the log, the throttler enforces your `RPD_LIMIT` / `TPM_LIMIT`:
+
+- warn on stderr at **80 % of the daily request limit**,
+- **stops the run** (clear exception, no more 429-spam) when the daily request limit is crossed,
+- warns when tokens in the current minute exceed `TPM_LIMIT`.
+
+Notes: MetaGPT's own `$` cost figures from `CostManager` show `$0.00` for current
+Gemini models (its price table only knows 1.x models) — token counts are still
+tracked there and here; spend in dollars is visible in Google AI Studio. Streamed
+responses carry no usage data, so with `stream: true` in the config those calls are
+throttled but not counted in this log.
+
 ## Run
 
 ```bash

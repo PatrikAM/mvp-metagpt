@@ -173,7 +173,10 @@ if [[ $NO_THROTTLE -eq 1 ]]; then
 else
   log "Instaluji RPM throttle (${RPM_LIMIT} RPM) do venv"
   SP="$(python3 -c 'import site; print(site.getsitepackages()[0])')"
-  sed "s/__DEFAULT_RPM__/${RPM_LIMIT}/" "$THROTTLE_SRC" > "$SP/gemini_throttle.py"
+  sed -e "s/__DEFAULT_RPM__/${RPM_LIMIT:-5}/" \
+      -e "s/__RPD_LIMIT__/${RPD_LIMIT:-500}/" \
+      -e "s/__TPM_LIMIT__/${TPM_LIMIT:-250000}/" \
+      "$THROTTLE_SRC" > "$SP/gemini_throttle.py"
   LAUNCHER="$VENV/bin/metagpt"
   # portabilní vložení importu (BSD i GNU): přes awk do temp souboru
   if [[ -f "$LAUNCHER" ]] && ! grep -q 'gemini_throttle' "$LAUNCHER"; then
