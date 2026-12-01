@@ -43,8 +43,22 @@ def _rpm() -> float:
     return _num("GEMINI_RPM", DEFAULT_RPM)
 
 
-def _gap() -> float:
-    r = _rpm()
+def _rpm_for_model(model) -> float:
+    """RPM pro konkrétní model. Přebítelné přes GEMINI_RPM_<MODEL>:
+    GEMINI_RPM_GEMINI_3_5_FLASH=5 GEMINI_RPM_GEMINI_3_5_FLASH_LITE=15
+    (model → velká písmena, nealnum znaky podtržítkem). Bez per-model
+    přepínače platí globální GEMINI_RPM / DEFAULT_RPM."""
+    if not model:
+        return _rpm()
+    norm = "".join(ch if ch.isalnum() else "_" for ch in str(model).upper()).strip("_")
+    key = f"GEMINI_RPM_{norm}"
+    if key in os.environ:
+        return _num(key, DEFAULT_RPM)
+    return _rpm()
+
+
+def _gap_for(model) -> float:
+    r = _rpm_for_model(model)
     return 60.0 / r if r > 0 else 0.0
 
 
@@ -155,7 +169,8 @@ def _record_response(rsp):
 def _wrap(target):
     async def _throttled(self, *args, **kwargs):
         global _next_slot
-        gap = _gap()
+        model = kwargs.get("model")
+        gap = _gap_for(model)
         if gap <= 0:
             rsp = await target(self, *args, **kwargs)
             _record_response(rsp)

@@ -1,0 +1,118 @@
+#!/usr/bin/env python
+"""Spustí MetaGPT software-company tým s modelem přiřazeným podle role.
+
+Role-model routing (z metagpt_gemini.env):
+  GEMINI_MODEL_PLANNING — ProductManager, Architect, ProjectManager, QaEngineer
+  GEMINI_MODEL_CODE     — Engineer (generování kódu)
+
+RPM limity podle modelu nastaví do prostředí (throttler je čte per volání).
+
+Použití:
+  python run_team.py "IDEA" [--n-round 5] [--no-tests] [--dry-run]
+"""
+
+import argparse
+import copy
+import os
+import sys
+
+# --- před importem metagpt: ochránit se proti namespace-shadowing ---
+# (artefakty běhu MetaGPT tvoria adresář ./metagpt/ bez __init__.py, který
+# by z projektu zastínil skutečný balíček). run_team.py nepotřebuje žádné
+# lokální importy, takže adresář skriptu z sys.path úplně vyndáme.
+_HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path[:] = [p for p in sys.path if os.path.abspath(p or ".") != _HERE]
+
+import gemini_throttle  # noqa: E402,F401  (aktivuje throttle + usage log)
+
+
+def load_env(path):
+    """Jednoduchý parser .env souboru: KEY=value / KEY="value", bez ohledu na komentáře."""
+    vals = {}
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, value = line.partition("=")
+            value = value.strip().strip('"').strip("'")
+            value = value.replace("$SCRIPT_DIR", _HERE).replace(
+                "$HOME", os.path.expanduser("~")
+            )
+            vals[key.strip()] = value
+    return vals
+
+
+def main():
+    parser = argparse.ArgumentParser(description="MetaGPT team s modelem dle role")
+    parser.add_argument("idea", help="Zadání projektu")
+    parser.add_argument("--n-round", type=int, default=5)
+    parser.add_argument("--investment", type=float, default=3.0)
+    parser.add_argument("--no-tests", action="store_true", help="Vynechat QaEngineer")
+    parser.add_argument(
+        "--dry-run", action="store_true",
+        help="Postav tým, vypiš role→model mapování a skonči (bez LLM volání)",
+    )
+    args = parser.parse_args()
+
+    env = load_env(os.path.join(_HERE, "metagpt_gemini.env"))
+    base_model = env.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
+    planning_model = env.get("GEMINI_MODEL_PLANNING") or base_model
+    code_model = env.get("GEMINI_MODEL_CODE") or base_model
+
+    # RPM limity per model — throttler je čte z prostředí per volání
+    if env.get("RPM_LIMIT_PLANNING"):
+        norm = "".join(c if c.isalnum() else "_" for c in planning_model.upper()).strip("_")
+        os.environ[f"GEMINI_RPM_{norm}"] = env["RPM_LIMIT_PLANNING"]
+    if env.get("RPM_LIMIT_CODE"):
+        norm = "".join(c if c.isalnum() else "_" for c in code_model.upper()).strip("_")
+        os.environ[f"GEMINI_RPM_{norm}"] = env["RPM_LIMIT_CODE"]
+
+    from metagpt.config2 import Config
+
+    base_cfg = Config.default()
+    cfg_planning = copy.deepcopy(base_cfg)
+    cfg_planning.llm.model = planning_model
+    cfg_code = copy.deepcopy(base_cfg)
+    cfg_code.llm.model = code_model
+
+    from metagpt.roles.architect import Architect
+    from metagpt.roles.engineer import Engineer
+    from metagpt.roles.product_manager import ProductManager
+    from metagpt.roles.project_manager import ProjectManager
+    from metagpt.roles.qa_engineer import QaEngineer
+    from metagpt.team import Team
+
+    plan_roles = [ProductManager(), Architect(), ProjectManager()]
+    for r in plan_roles:
+        r.config = cfg_planning
+
+    code_roles = [Engineer(n_borg=5, use_code_review=True)]
+    for r in code_roles:
+        r.config = cfg_code
+
+    roles = plan_roles + code_roles
+    if not args.no_tests:
+        qa = QaEngineer()
+        qa.config = cfg_planning
+        roles.append(qa)
+
+    company = Team()
+    company.hire(roles)
+    company.invest(args.investment)
+
+    if args.dry_run:
+        print("Role → model mapování:")
+        for r in roles:
+            print(f"  {r.__class__.__name__:16} → {r.config.llm.model}")
+        print(f"n_round: {args.n_round}, tests: {'off' if args.no_tests else 'on'}")
+        return
+
+    import asyncio
+
+    company.run_project(args.idea)
+    asyncio.run(company.run(n_round=args.n_round))
+
+
+if __name__ == "__main__":
+    main()

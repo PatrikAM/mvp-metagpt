@@ -20,6 +20,7 @@ fi
 # Výchozí hodnoty, pokud by v env souboru něco chybělo
 GEMINI_MODEL="${GEMINI_MODEL:-gemini-3.8-flash}"
 RPM_LIMIT="${RPM_LIMIT:-5}"
+TEMPERATURE="${TEMPERATURE:-0.2}"
 GEM_BASE="${GEM_BASE:-https://generativelanguage.googleapis.com/v1beta/openai/}"
 VENV="${VENV:-$HOME/.venvs/metagpt}"
 CFG_DIR="${CFG_DIR:-$HOME/.metagpt}"
@@ -151,6 +152,15 @@ fi
 
 # ---------- 5) Konfigurace MetaGPT ----------
 log "Zapisuji konfiguraci: $CFG"
+# validace teploty (pydantic čeká float v <0,2>)
+if ! printf '%s' "$TEMPERATURE" | grep -qE '^[0-9]+(\.[0-9]+)?$'; then
+  die "TEMPERATURE='$TEMPERATURE' není číslo (očekávám 0.0–2.0, viz metagpt_gemini.env)"
+fi
+if python3 -c "import sys; sys.exit(0 if 0.0 <= float('$TEMPERATURE') <= 2.0 else 1)"; then
+  :
+else
+  die "TEMPERATURE=$TEMPERATURE je mimo rozsah 0.0–2.0"
+fi
 mkdir -p "$CFG_DIR"
 if [[ -f "$CFG" ]]; then
   cp "$CFG" "$CFG.bak.$(date +%s)"
@@ -161,6 +171,7 @@ llm:
   base_url: "$GEM_BASE"
   api_key: "$GEMINI_API_KEY"
   model: "$GEMINI_MODEL"
+  temperature: $TEMPERATURE
 EOF
 chmod 600 "$CFG"
 

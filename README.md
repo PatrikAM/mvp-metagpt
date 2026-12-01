@@ -42,6 +42,7 @@ never edit the script itself to change behavior.
 | `RPM_LIMIT` | Requests per minute your key may make. Used to compute the throttle gap `60 / RPM_LIMIT` seconds and baked into the installed throttler as its default | `15` (examples in AI Studio show as low as 5) |
 | `RPD_LIMIT` | Requests per **day** quota, shown in AI Studio. Informational only — MetaGPT isn't daily-quota-aware; see the warning under *Throttle control* | `500` |
 | `TPM_LIMIT` | Tokens per minute quota, shown in AI Studio. Informational only; the throttle doesn't track token usage | `250000` |
+| `TEMPERATURE` | LLM sampling temperature written into `config2.yaml`. `0` = deterministic, higher = more creative. For code generation keep it low. Validated by the script: number in `0.0–2.0` | `0.2` |
 | `GEM_BASE` | Gemini's OpenAI-compatible endpoint (must keep the trailing-slash style; the script appends `models` etc. safely) | `"https://generativelanguage.googleapis.com/v1beta/openai/"` |
 | `VENV` | Where the virtualenv is created. Relative name resolves inside the script's directory | `"$SCRIPT_DIR/.venv"` |
 | `CFG_DIR` | Where the MetaGPT config `config2.yaml` is written. Fall back: script defaults to `$HOME/.metagpt` if the key is missing | `"$HOME/.metagpt"` |
@@ -154,6 +155,39 @@ metagpt "Vytvoř jednoduchou CLI kalkulačku v Pythonu" --n-round 2
 - `--n-round` controls how many agent rounds run — each round costs several LLM calls
 - Throttle is automatic: parallel role calls are serialized with a minimal gap;
   HTTP 429 responses trigger wait-and-retry (respects `Retry-After`, up to 8 attempts)
+
+## Role-based model routing (`run_team.py`)
+
+`metagpt` CLI runs the fixed software-company team on a single model. To give
+different roles different models (and different RPM budgets), use:
+
+```bash
+.venv/bin/python run_team.py "Vytvoř jednoduchou CLI kalkulačku v Pythonu" --n-round 5
+```
+
+Role groups (configured in `metagpt_gemini.env`):
+
+| Group | Roles | Key | Default |
+|---|---|---|---|
+| planning | ProductManager, Architect, ProjectManager, QaEngineer | `GEMINI_MODEL_PLANNING` | falls back to `GEMINI_MODEL` |
+| code | Engineer (code generation, n_borg=5) | `GEMINI_MODEL_CODE` | falls back to `GEMINI_MODEL` |
+
+Per-model RPM limits are applied automatically by the throttler — it picks the gap
+by the model of each call:
+
+| Key | Meaning |
+|---|---|
+| `RPM_LIMIT_PLANNING` | RPM for the planning group's model (set via `GEMINI_RPM_<MODEL>` env) |
+| `RPM_LIMIT_CODE` | RPM for the code group's model |
+
+Other flags: `--n-round N`, `--investment X`, `--no-tests` (drop the QaEngineer),
+`--dry-run` (print the role→model mapping and exit — no LLM calls, good for checking
+the config). Per-model RPM can also be overridden without the env file:
+`GEMINI_RPM_GEMINI_3_5_FLASH=10 python run_team.py ...`.
+
+Note: plain `metagpt` CLI runs use a single model (`GEMINI_MODEL`) with the global
+`RPM_LIMIT` — per-model limits only apply via `run_team.py` (or by exporting the
+`GEMINI_RPM_<MODEL>` variables yourself).
 
 ## Throttle control
 
