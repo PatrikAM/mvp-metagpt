@@ -17,13 +17,35 @@ else
   echo "[!] Chybí $ENV_FILE, používám výchozí hodnoty." >&2
 fi
 
+log()  { printf '\n\033[1;34m==> %s\033[0m\n' "$*"; }
+warn() { printf '\033[1;33m[!] %s\033[0m\n' "$*"; }
+die()  { printf '\033[1;31m[X] %s\033[0m\n' "$*" >&2; exit 1; }
+
 # Výchozí hodnoty, pokud by v env souboru něco chybělo
 GEMINI_MODEL="${GEMINI_MODEL:-gemini-3.8-flash}"
-RPM_LIMIT="${RPM_LIMIT:-5}"
+RPM_LIMIT="${RPM_LIMIT:-15}"
+RPD_LIMIT="${RPD_LIMIT:-500}"
+TPM_LIMIT="${TPM_LIMIT:-250000}"
 TEMPERATURE="${TEMPERATURE:-0.2}"
+# per-model routing (run_team.py) — bez vyplněné hodnoty se použije GEMINI_MODEL
+GEMINI_MODEL_PLANNING="${GEMINI_MODEL_PLANNING:-$GEMINI_MODEL}"
+GEMINI_MODEL_CODE="${GEMINI_MODEL_CODE:-$GEMINI_MODEL}"
 GEM_BASE="${GEM_BASE:-https://generativelanguage.googleapis.com/v1beta/openai/}"
 VENV="${VENV:-$HOME/.venvs/metagpt}"
 CFG_DIR="${CFG_DIR:-$HOME/.metagpt}"
+
+# --- validace číselných limitů (numerické, nezáporné) ---
+for _var in RPM_LIMIT RPD_LIMIT TPM_LIMIT \
+            RPM_LIMIT_PLANNING RPD_LIMIT_PLANNING TPM_LIMIT_PLANNING \
+            RPM_LIMIT_CODE RPD_LIMIT_CODE TPM_LIMIT_CODE; do
+  _val="${!_var:-}"
+  [[ -z "$_val" ]] && continue   # per-model limity jsou volitelné
+  if ! printf '%s' "$_val" | grep -qE '^[0-9]+(\.[0-9]+)?$'; then
+    die "$_var='$_val' v metagpt_gemini.env není nezáporné číslo."
+  fi
+done
+unset _var _val
+
 CFG="$CFG_DIR/config2.yaml"
 REPORT="$HOME/metagpt_diagnostika.txt"
 RUN_TEST=0
@@ -41,10 +63,6 @@ THROTTLE_SRC="$SCRIPT_DIR/gemini_throttle.py"
 if [[ -z "${GEMINI_API_KEY:-}" || "${GEMINI_API_KEY:-}" == "DUMMY_KEY_REPLACE_ME" ]]; then
   GEMINI_API_KEY=""
 fi
-
-log()  { printf '\n\033[1;34m==> %s\033[0m\n' "$*"; }
-warn() { printf '\033[1;33m[!] %s\033[0m\n' "$*"; }
-die()  { printf '\033[1;31m[X] %s\033[0m\n' "$*" >&2; exit 1; }
 
 # ---------- 1) Python 3.9–3.11 (MetaGPT nepodporuje 3.12+) ----------
 log "Hledám vhodný Python (MetaGPT vyžaduje 3.9–3.11)"
@@ -142,12 +160,23 @@ vygenerujte si v AI Studio (https://aistudio.google.com/apikey) klasický
 API klíč začínající 'AIza...' a vložte ho do $ENV_FILE (GEMINI_API_KEY)."
   fi
 fi
-if printf '%s' "$MODELS_JSON" | grep -q "\"$GEMINI_MODEL\"\|models/$GEMINI_MODEL\|/$GEMINI_MODEL\""; then
-  echo "Model nalezen a klíč platí."
-else
-  warn "Model '$GEMINI_MODEL' nebyl v seznamu modelů nalezen."
-  warn "Zkontrolujte název v AI Studiu nebo v metagpt_gemini.env (GEMINI_MODEL)."
-  warn "Pokračuji."
+check_model() {
+  # $1 = název modelu, $2 = popis (pro chybové hlášky)
+  local model="$1" label="$2"
+  if printf '%s' "$MODELS_JSON" | grep -q "\"$model\"\|models/$model\|/$model\""; then
+    echo "Model $label '$model' nalezen a klíč platí."
+  else
+    warn "Model $label '$model' nebyl v seznamu modelů nalezen."
+    warn "Zkontrolujte název v AI Studiu nebo v metagpt_gemini.env."
+  fi
+}
+check_model "$GEMINI_MODEL" "(výchozí, GEMINI_MODEL)"
+# per-model routing (run_team.py) — validujeme jen modely odlišné od výchozího
+if [[ "$GEMINI_MODEL_PLANNING" != "$GEMINI_MODEL" ]]; then
+  check_model "$GEMINI_MODEL_PLANNING" "(planning/QA, GEMINI_MODEL_PLANNING)"
+fi
+if [[ "$GEMINI_MODEL_CODE" != "$GEMINI_MODEL" && "$GEMINI_MODEL_CODE" != "$GEMINI_MODEL_PLANNING" ]]; then
+  check_model "$GEMINI_MODEL_CODE" "(kód, GEMINI_MODEL_CODE)"
 fi
 
 # ---------- 5) Konfigurace MetaGPT ----------
@@ -182,11 +211,11 @@ chmod 600 "$CFG"
 if [[ $NO_THROTTLE -eq 1 ]]; then
   warn "Throttle vypnut (--no-throttle). Pozor na 429 a utracenou kvótu."
 else
-  log "Instaluji RPM throttle (${RPM_LIMIT} RPM) do venv"
+  log "Instaluji throttle do venv (RPM=${RPM_LIMIT}, RPD=${RPD_LIMIT}, TPM=${TPM_LIMIT}; per-model limity přebírá throttler z env za běhu)"
   SP="$(python3 -c 'import site; print(site.getsitepackages()[0])')"
-  sed -e "s/__DEFAULT_RPM__/${RPM_LIMIT:-5}/" \
-      -e "s/__RPD_LIMIT__/${RPD_LIMIT:-500}/" \
-      -e "s/__TPM_LIMIT__/${TPM_LIMIT:-250000}/" \
+  sed -e "s/__DEFAULT_RPM__/${RPM_LIMIT}/" \
+      -e "s/__RPD_LIMIT__/${RPD_LIMIT}/" \
+      -e "s/__TPM_LIMIT__/${TPM_LIMIT}/" \
       "$THROTTLE_SRC" > "$SP/gemini_throttle.py"
   LAUNCHER="$VENV/bin/metagpt"
   # portabilní vložení importu (BSD i GNU): přes awk do temp souboru
@@ -200,7 +229,7 @@ else
   # ověření instalované kopie: z cílového adresáře, aby se nenačetl
   # kandidát z projektu s nevyplněným placeholderem
   if ( cd "$SP" && python3 -c 'import gemini_throttle' ); then
-    echo "Throttle aktivní (default ${RPM_LIMIT} RPM, přebitelné env GEMINI_RPM)."
+    echo "Throttle aktivní (default RPM=${RPM_LIMIT}, RPD=${RPD_LIMIT}, TPM=${TPM_LIMIT}; přebitelné env GEMINI_RPM/GEMINI_RPD/GEMINI_TPM a GEMINI_*_<MODEL>)."
   else
     die "gemini_throttle se v $SP nenainstaloval/idle se nezaimportoval"
   fi
@@ -239,7 +268,9 @@ fi
 log "Hotovo"
 echo "Aktivace prostředí:  source $VENV/bin/activate"
 echo "Spuštění:            metagpt \"Váš požadavek\" --n-round 2"
-echo "RPM throttle:        aktivní (${RPM_LIMIT} RPM); dočasné přenastavení: GEMINI_RPM=10 metagpt ..."
+echo "Role-routing:        .venv/bin/python run_team.py \"...\" (planning: $GEMINI_MODEL_PLANNING, kód: $GEMINI_MODEL_CODE)"
+echo "Throttle:            aktivní (RPM=${RPM_LIMIT}, RPD=${RPD_LIMIT}, TPM=${TPM_LIMIT});"
+echo "                     dočasné přenastavení: GEMINI_RPM=10 metagpt ..."
 echo "                     vypnutí: bash $0 --no-throttle (nebo GEMINI_RPM=0)"
 echo
 echo "Fallback: pokud MetaGPT nebude vyhovovat, zkuste ChatDev:"

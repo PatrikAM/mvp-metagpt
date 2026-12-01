@@ -37,11 +37,11 @@ never edit the script itself to change behavior.
 
 | Key | Meaning | Example / default |
 |---|---|---|
-| `GEMINI_MODEL` | Model name your API key will use. Must exist for your key — the script validates it against the live model list. Google retires models regularly (`gemini-2.5-flash` already returns 404 for new users), so check the current list: `curl -s -H "Authorization: Bearer $KEY" "$GEM_BASE/models"` | `"gemini-3.5-flash-lite"` |
+| `GEMINI_MODEL` | Model name your API key will use. Must exist for your key — the script validates it (and `GEMINI_MODEL_PLANNING` / `GEMINI_MODEL_CODE`) against the live model list. Google retires models regularly (`gemini-2.5-flash` already returns 404 for new users), so check the current list: `curl -s -H "Authorization: Bearer $KEY" "$GEM_BASE/models"` | `"gemini-3.5-flash-lite"` |
 | `GEMINI_API_KEY` | Your Gemini API key, stored in plaintext in this file. `AQ.…` keys are short-lived tokens — always prefer a permanent `AIza…` key from AI Studio. If left as `DUMMY_KEY_REPLACE_ME` or empty, the script asks for the key at setup with hidden input | `"AIza…"` |
 | `RPM_LIMIT` | Requests per minute your key may make. Used to compute the throttle gap `60 / RPM_LIMIT` seconds and baked into the installed throttler as its default | `15` (examples in AI Studio show as low as 5) |
-| `RPD_LIMIT` | Requests per **day** quota, shown in AI Studio. Informational only — MetaGPT isn't daily-quota-aware; see the warning under *Throttle control* | `500` |
-| `TPM_LIMIT` | Tokens per minute quota, shown in AI Studio. Informational only; the throttle doesn't track token usage | `250000` |
+| `RPD_LIMIT` | Requests per **day** quota, shown in AI Studio. Enforced by the throttler per model (80 % warning, run stops when crossed) as the fallback for models without a per-model override | `500` |
+| `TPM_LIMIT` | Tokens per minute quota, shown in AI Studio. Enforced per model as the fallback — the throttler warns on stderr when the current minute exceeds it | `250000` |
 | `TEMPERATURE` | LLM sampling temperature written into `config2.yaml`. `0` = deterministic, higher = more creative. For code generation keep it low. Validated by the script: number in `0.0–2.0` | `0.2` |
 | `GEM_BASE` | Gemini's OpenAI-compatible endpoint (must keep the trailing-slash style; the script appends `models` etc. safely) | `"https://generativelanguage.googleapis.com/v1beta/openai/"` |
 | `VENV` | Where the virtualenv is created. Relative name resolves inside the script's directory | `"$SCRIPT_DIR/.venv"` |
@@ -119,24 +119,53 @@ The throttler records every (non-streamed) LLM response to
 `~/.metagpt/gemini_usage.jsonl` — one JSON line per call, surviving across runs:
 
 ```json
-{"date": "2026-11-25", "ts": "...", "model": "gemini-3.5-flash-lite",
+{"date": "2026-11-25", "ts": "...", "run_id": "kalkulacka-20261201-100000",
+ "model": "gemini-3.5-flash-lite",
  "prompt_tokens": 1234, "completion_tokens": 567, "total_tokens": 1801,
+ "runtime": 2.34, "rate_limit_pause": 11.5, "rate_limit_pauses": 2,
  "requests_today": 3, "tokens_today": 5400}
 ```
 
-Quick views:
+Field meanings:
+
+| Field | Meaning |
+|---|---|
+| `run_id` | Identifier of the run/project. `run_team.py` sets it automatically (`<slug-of-idea>-<timestamp>`, overridable via `--run-id`); plain `metagpt` runs can set `GEMINI_RUN_ID` themselves, otherwise the field is empty |
+| `runtime` | Seconds the LLM call itself took (throttle waiting not included) |
+| `rate_limit_pause` | Total seconds this call spent waiting — throttle-slot gaps plus 429 backoff |
+| `rate_limit_pauses` | Number of waits > 0 for this call |
+
+Per-run / per-project views:
 
 ```bash
-tail -5 ~/.metagpt/gemini_usage.jsonl                                    # last calls
-awk -F'"requests_today": ' '{print $2}' <(tail -1 ...)                    # meh — better:
-tail -1 ~/.metagpt/gemini_usage.jsonl | python3 -c 'import json,sys; d=json.load(sys.stdin); print("requests today:", d["requests_today"], "| tokens today:", d["tokens_today"])'
+# totals for one run (run_id from the run_team.py output)
+grep '"run_id": "kalkulacka-20261201-100000"' ~/.metagpt/gemini_usage.jsonl | \
+  python3 -c 'import json,sys
+t=s=p=0.0; n=0
+for line in sys.stdin:
+    d=json.loads(line); n+=1
+    t+=d["total_tokens"]; s+=d["runtime"]; p+=d["rate_limit_pause"]
+print(f"calls={n} tokens={t:.0f} llm_time={s:.1f}s rate_limit_wait={p:.1f}s")'
+
+# all runs today, with per-run totals
+python3 -c 'import json,os,collections
+agg=collections.defaultdict(lambda: [0,0,0.0,0.0])
+for line in open(os.path.expanduser("~/.metagpt/gemini_usage.jsonl")):
+    d=json.loads(line)
+    a=agg[d.get("run_id") or "(no run_id)"]
+    a[0]+=1; a[1]+=d["total_tokens"]; a[2]+=d.get("runtime") or 0; a[3]+=d.get("rate_limit_pause") or 0
+for run,(n,t,s,p) in sorted(agg.items()):
+    print(f"{run:50} calls={n:3} tokens={t:7.0f} llm={s:6.1f}s wait={p:6.1f}s")'
 ```
 
-On top of the log, the throttler enforces your `RPD_LIMIT` / `TPM_LIMIT`:
+On top of the log, the throttler enforces the RPD/TPM limits **per model** (limit
+resolution: `GEMINI_RPD_<MODEL>` / `GEMINI_TPM_<MODEL>` env > global `RPD_LIMIT` /
+`TPM_LIMIT` from the env file > baked default):
 
-- warn on stderr at **80 % of the daily request limit**,
-- **stops the run** (clear exception, no more 429-spam) when the daily request limit is crossed,
-- warns when tokens in the current minute exceed `TPM_LIMIT`.
+- warn on stderr at **80 % of that model's daily request limit**,
+- **stops the run** (clear exception, no more 429-spam) when a model's daily request
+  limit is crossed — other models' budgets are unaffected, only the exhausted one halts,
+- warns when that model's tokens in the current minute exceed its `TPM` limit.
 
 Notes: MetaGPT's own `$` cost figures from `CostManager` show `$0.00` for current
 Gemini models (its price table only knows 1.x models) — token counts are still
@@ -172,22 +201,27 @@ Role groups (configured in `metagpt_gemini.env`):
 | planning | ProductManager, Architect, ProjectManager, QaEngineer | `GEMINI_MODEL_PLANNING` | falls back to `GEMINI_MODEL` |
 | code | Engineer (code generation, n_borg=5) | `GEMINI_MODEL_CODE` | falls back to `GEMINI_MODEL` |
 
-Per-model RPM limits are applied automatically by the throttler — it picks the gap
-by the model of each call:
+Per-model RPM/RPD/TPM limits are applied automatically by the throttler — it picks
+the gap by the model of each call, and tracks daily/minute token budgets per model:
 
 | Key | Meaning |
 |---|---|
-| `RPM_LIMIT_PLANNING` | RPM for the planning group's model (set via `GEMINI_RPM_<MODEL>` env) |
+| `RPM_LIMIT_PLANNING` | Requests/minute for the planning group's model (exported as `GEMINI_RPM_<MODEL>`) |
+| `RPD_LIMIT_PLANNING` | Requests/**day** for the planning group's model (exported as `GEMINI_RPD_<MODEL>`) |
+| `TPM_LIMIT_PLANNING` | Tokens/minute for the planning group's model (exported as `GEMINI_TPM_<MODEL>`) |
 | `RPM_LIMIT_CODE` | RPM for the code group's model |
+| `RPD_LIMIT_CODE` | RPD for the code group's model |
+| `TPM_LIMIT_CODE` | TPM for the code group's model |
 
 Other flags: `--n-round N`, `--investment X`, `--no-tests` (drop the QaEngineer),
 `--dry-run` (print the role→model mapping and exit — no LLM calls, good for checking
-the config). Per-model RPM can also be overridden without the env file:
-`GEMINI_RPM_GEMINI_3_5_FLASH=10 python run_team.py ...`.
+the config). Any per-model limit can also be overridden without the env file, e.g.
+`GEMINI_RPM_GEMINI_3_5_FLASH=10 GEMINI_RPD_GEMINI_3_5_FLASH=50 python run_team.py ...`
+(model name → uppercase, non-alphanumeric → `_`).
 
 Note: plain `metagpt` CLI runs use a single model (`GEMINI_MODEL`) with the global
-`RPM_LIMIT` — per-model limits only apply via `run_team.py` (or by exporting the
-`GEMINI_RPM_<MODEL>` variables yourself).
+`RPM_LIMIT` / `RPD_LIMIT` / `TPM_LIMIT` — per-model limits only apply via
+`run_team.py` (or by exporting the `GEMINI_<LIMIT>_<MODEL>` variables yourself).
 
 ## Throttle control
 
@@ -199,13 +233,15 @@ GEMINI_RPM=10 metagpt "..." --n-round 2   # override for one run
 GEMINI_RPM=0  metagpt "..."               # disable for one run
 ```
 
-To change limits permanently, edit `RPM_LIMIT` (and `RPD_LIMIT`, `TPM_LIMIT` for
-reference) in `metagpt_gemini.env`, then rerun the setup script.
+To change limits permanently, edit `RPM_LIMIT` (and `RPD_LIMIT`, `TPM_LIMIT`) in
+`metagpt_gemini.env`, then rerun the setup script. With `run_team.py`, use the
+per-group keys (`RPM_LIMIT_PLANNING` / `RPM_LIMIT_CODE`, etc.).
 
-⚠️ **Daily quota (`RPD_LIMIT` in the env file) cannot be throttled around.**
-One `--n-round N` run makes roughly 5–15 LLM calls. With a tiny daily limit you get
-only 1–2 runs a day regardless of RPM throttling. Active development on free tier
-wants a higher-RPD model tier or a pay-as-you-go key.
+⚠️ **Daily quota (`RPD_LIMIT`, per model) cannot be throttled around.**
+One `--n-round N` run makes roughly 5–15 LLM calls. With a tiny daily limit (e.g. 20
+for the flash planning group) you get only 1–2 runs a day regardless of RPM
+throttling — the throttler stops the run as soon as a model's RPD is crossed. Active
+development on free tier wants a higher-RPD model tier or a pay-as-you-go key.
 
 ## Update
 

@@ -7,10 +7,13 @@ Zabalí create() na async chat.completions tak, aby:
   3) každé NTĚLOVÉ volání (streamované volání usage nemá) se zapisuje do
      JSONL usage logu a počítá do denních/minutových statistik — s varováním
      při blížení se k limitům (RPD, TPM) a zastavením při jejich překročení.
+     Každý záznam nese run_id (env GEMINI_RUN_ID, nastavuje run_team.py),
+     runtime (doba samotného volání) a rate_limit_pause/pauses (čekání
+     na throttle slot a 429 backoff).
 
 Aktivuje se naimportováním (viz launcher v .venv/bin/metagpt). Přebíratelné
 proměnné prostředí: GEMINI_RPM (0 = vypne throttle), GEMINI_RPD, GEMINI_TPM,
-GEMINI_USAGE_LOG (cesta k usage logu).
+GEMINI_USAGE_LOG (cesta k usage logu), GEMINI_RUN_ID (identifikátor běhu).
 Defaultní limity (RPM/RPD/TPM) se při instalaci propíšou setup skriptem
 z metagpt_gemini.env.
 """
@@ -64,11 +67,33 @@ def _gap_for(model) -> float:
 
 # ---------- usage accounting ----------
 
+def _norm_model(model) -> str:
+    """model → klíč pro env proměnné: GEMINI-3.5-flash → GEMINI_3_5_FLASH"""
+    return "".join(ch if ch.isalnum() else "_" for ch in str(model).upper()).strip("_")
+
+
+def _limit(env_global: str, model, prefix: str, default) -> float:
+    """Limit pro model: GEMINI_<PREFIX>_<MODEL> > <env_global> > default."""
+    if model:
+        per_model = os.environ.get(f"GEMINI_{prefix}_{_norm_model(model)}")
+        if per_model is not None:
+            try:
+                return float(per_model)
+            except ValueError:
+                pass
+    return _num(env_global, default)
+
+
 def _usage_log_path() -> str:
     return os.environ.get(
         "GEMINI_USAGE_LOG",
         os.path.join(os.path.expanduser("~"), ".metagpt", "gemini_usage.jsonl"),
     )
+
+
+def _run_id() -> str:
+    """Identifikátor běhu/projektu do usage logu (GEMINI_RUN_ID)."""
+    return os.environ.get("GEMINI_RUN_ID", "")
 
 
 def _today() -> str:
@@ -80,15 +105,15 @@ def _warn(msg: str) -> None:
 
 
 class _Usage:
-    """Denní a minutové počty načtené z usage logu (přetrvávají mezi běhy)."""
+    """Denní a minutové počty PER MODEL, načtené z usage logu (přetrvávají mezi běhy)."""
 
     def __init__(self):
         self.day = _today()
-        self.rpd = 0          # požadavky dnes
-        self.tokens_today = 0
-        self.minute = 0       # (epoch_min, tokens) okénko pro TPM
-        self.minute_tokens = 0
-        self.rpd_warned_80 = False
+        self.rpd = {}            # model → požadavky dnes
+        self.tokens_today = {}   # model → tokeny dnes
+        self.minute = {}         # model → epoch_min okénka
+        self.minute_tokens = {}  # model → tokeny v aktuální minutě
+        self.rpd_warned_80 = set()
         self._load_today()
 
     def _load_today(self):
@@ -100,31 +125,38 @@ class _Usage:
                     except ValueError:
                         continue
                     if rec.get("date") == self.day:
-                        self.rpd += 1
-                        self.tokens_today += int(rec.get("total_tokens") or 0)
+                        m = rec.get("model") or "unknown"
+                        self.rpd[m] = self.rpd.get(m, 0) + 1
+                        self.tokens_today[m] = self.tokens_today.get(m, 0) + int(rec.get("total_tokens") or 0)
         except FileNotFoundError:
             pass
         except OSError:
             pass
 
-    def record(self, model, prompt_tokens, completion_tokens) -> None:
+    def record(self, model, prompt_tokens, completion_tokens,
+               runtime=None, pause=0.0, pauses=0) -> None:
+        model = model or "unknown"
         now = time.time()
         epoch_min = int(now // 60)
-        if epoch_min != self.minute:
-            self.minute, self.minute_tokens = epoch_min, 0
-        self.minute_tokens += int(prompt_tokens) + int(completion_tokens)
-        self.rpd += 1
-        self.tokens_today += int(prompt_tokens) + int(completion_tokens)
+        if self.minute.get(model) != epoch_min:
+            self.minute[model], self.minute_tokens[model] = epoch_min, 0
+        self.minute_tokens[model] += int(prompt_tokens) + int(completion_tokens)
+        self.rpd[model] = self.rpd.get(model, 0) + 1
+        self.tokens_today[model] = self.tokens_today.get(model, 0) + int(prompt_tokens) + int(completion_tokens)
 
         rec = {
             "date": self.day,
             "ts": _dt.datetime.now().isoformat(timespec="seconds"),
+            "run_id": _run_id(),
             "model": model,
             "prompt_tokens": int(prompt_tokens),
             "completion_tokens": int(completion_tokens),
             "total_tokens": int(prompt_tokens) + int(completion_tokens),
-            "requests_today": self.rpd,
-            "tokens_today": self.tokens_today,
+            "runtime": round(float(runtime), 3) if runtime is not None else None,
+            "rate_limit_pause": round(float(pause), 3),
+            "rate_limit_pauses": int(pauses),
+            "requests_today": self.rpd[model],
+            "tokens_today": self.tokens_today[model],
         }
         try:
             with open(_usage_log_path(), "a", encoding="utf-8") as f:
@@ -132,27 +164,27 @@ class _Usage:
         except OSError:
             pass
 
-        # varování / zastavení dle limitů
-        rpd = _num("GEMINI_RPD", DEFAULT_RPD)
-        tpm = _num("GEMINI_TPM", DEFAULT_TPM)
+        # varování / zastavení dle limitů (per model; GEMINI_RPD_<MODEL> > GEMINI_RPD > default)
+        rpd = _limit("GEMINI_RPD", model, "RPD", DEFAULT_RPD)
+        tpm = _limit("GEMINI_TPM", model, "TPM", DEFAULT_TPM)
         if rpd > 0:
-            if not self.rpd_warned_80 and self.rpd >= 0.8 * rpd:
-                self.rpd_warned_80 = True
-                _warn(f"Blíží se dennímu limitu: {self.rpd}/{int(rpd)} requestů dnes.")
-            if self.rpd >= rpd:
+            if model not in self.rpd_warned_80 and self.rpd[model] >= 0.8 * rpd:
+                self.rpd_warned_80.add(model)
+                _warn(f"Model {model} se blíží dennímu limitu: {self.rpd[model]}/{int(rpd)} requestů dnes.")
+            if self.rpd[model] >= rpd:
                 raise RuntimeError(
-                    f"[gemini_throttle] Denní limit {int(rpd)} requestů vyčerpán "
-                    f"({self.rpd} dnes). Daily quota reset je o půlnoci Pacific. "
+                    f"[gemini_throttle] Model {model}: denní limit {int(rpd)} requestů vyčerpán "
+                    f"({self.rpd[model]} dnes). Daily quota reset je o půlnoci Pacific. "
                     "Běh zastaven, ať se neplýtvá dalšími voláními na 429."
                 )
-        if tpm > 0 and self.minute_tokens > tpm:
-            _warn(f"Tokeny za minutu ({self.minute_tokens}) překročily TPM limit {int(tpm)}.")
+        if tpm > 0 and self.minute_tokens[model] > tpm:
+            _warn(f"Model {model}: tokeny za minutu ({self.minute_tokens[model]}) překročily TPM limit {int(tpm)}.")
 
 
 _usage = _Usage()
 
 
-def _record_response(rsp):
+def _record_response(rsp, runtime=None, pause=0.0, pauses=0):
     usage = getattr(rsp, "usage", None)
     if usage is None:
         return  # stream / staré SDK bez usage
@@ -161,6 +193,9 @@ def _record_response(rsp):
         model,
         getattr(usage, "prompt_tokens", 0) or 0,
         getattr(usage, "completion_tokens", 0) or 0,
+        runtime=runtime,
+        pause=pause,
+        pauses=pauses,
     )
 
 
@@ -172,11 +207,14 @@ def _wrap(target):
         model = kwargs.get("model")
         gap = _gap_for(model)
         if gap <= 0:
+            t0 = time.monotonic()
             rsp = await target(self, *args, **kwargs)
-            _record_response(rsp)
+            _record_response(rsp, runtime=time.monotonic() - t0)
             return rsp
 
         last_exc = None
+        pause_total = 0.0   # celkové čekání kvůli throttle slotům + 429 backoffu
+        n_pauses = 0        # počet čekání > 0
         for attempt in range(8):
             # zařadit se do fronty a rezervovat si další slot
             async with _lock:
@@ -184,10 +222,14 @@ def _wrap(target):
                 wait = max(0.0, _next_slot - now)
                 _next_slot = now + wait + gap
             if wait > 0:
+                pause_total += wait
+                n_pauses += 1
                 await asyncio.sleep(wait)
             try:
+                t0 = time.monotonic()
                 rsp = await target(self, *args, **kwargs)
-                _record_response(rsp)
+                _record_response(rsp, runtime=time.monotonic() - t0,
+                                 pause=pause_total, pauses=n_pauses)
                 return rsp
             except openai.RateLimitError as exc:
                 last_exc = exc
@@ -201,6 +243,8 @@ def _wrap(target):
                 # posunout celý plán, ať se 429 neopakuje ihned
                 async with _lock:
                     _next_slot = max(_next_slot, time.monotonic() + penalty)
+                pause_total += penalty
+                n_pauses += 1
                 await asyncio.sleep(penalty)
         raise last_exc
 

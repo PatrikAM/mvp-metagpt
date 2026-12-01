@@ -8,12 +8,14 @@ Role-model routing (z metagpt_gemini.env):
 RPM limity podle modelu nastaví do prostředí (throttler je čte per volání).
 
 Použití:
-  python run_team.py "IDEA" [--n-round 5] [--no-tests] [--dry-run]
+  python run_team.py "IDEA" [--n-round 5] [--no-tests] [--run-id ID] [--dry-run]
 """
 
 import argparse
 import copy
+import datetime
 import os
+import re
 import sys
 
 # --- před importem metagpt: ochránit se proti namespace-shadowing ---
@@ -53,20 +55,49 @@ def main():
         "--dry-run", action="store_true",
         help="Postav tým, vypiš role→model mapování a skonči (bez LLM volání)",
     )
+    parser.add_argument(
+        "--run-id", default=None,
+        help="Identifikátor běhu do usage logu (GEMINI_RUN_ID). "
+             "Výchozí: <slug z zadání>-<časová značka>",
+    )
     args = parser.parse_args()
+
+    # run_id pro usage log: čitelný slug z zadání + časová značka, aby byl
+    # každý běh v ~/.metagpt/gemini_usage.jsonl jednoznačně dohledatelný
+    if args.run_id:
+        run_id = args.run_id
+    else:
+        slug = re.sub(r"[^a-zA-Z0-9]+", "-", args.idea).strip("-").lower()[:40]
+        run_id = f"{slug or 'run'}-{datetime.datetime.now().strftime('%Y%m%d-%H%M%S')}"
+    os.environ["GEMINI_RUN_ID"] = run_id
 
     env = load_env(os.path.join(_HERE, "metagpt_gemini.env"))
     base_model = env.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
     planning_model = env.get("GEMINI_MODEL_PLANNING") or base_model
     code_model = env.get("GEMINI_MODEL_CODE") or base_model
 
-    # RPM limity per model — throttler je čte z prostředí per volání
-    if env.get("RPM_LIMIT_PLANNING"):
-        norm = "".join(c if c.isalnum() else "_" for c in planning_model.upper()).strip("_")
-        os.environ[f"GEMINI_RPM_{norm}"] = env["RPM_LIMIT_PLANNING"]
-    if env.get("RPM_LIMIT_CODE"):
-        norm = "".join(c if c.isalnum() else "_" for c in code_model.upper()).strip("_")
-        os.environ[f"GEMINI_RPM_{norm}"] = env["RPM_LIMIT_CODE"]
+    # Limity per model — throttler je čte z prostředí per volání
+    def export_limits(model, rpm, rpd, tpm):
+        norm = "".join(c if c.isalnum() else "_" for c in model.upper()).strip("_")
+        if rpm:
+            os.environ[f"GEMINI_RPM_{norm}"] = str(rpm)
+        if rpd:
+            os.environ[f"GEMINI_RPD_{norm}"] = str(rpd)
+        if tpm:
+            os.environ[f"GEMINI_TPM_{norm}"] = str(tpm)
+
+    export_limits(
+        planning_model,
+        env.get("RPM_LIMIT_PLANNING"),
+        env.get("RPD_LIMIT_PLANNING"),
+        env.get("TPM_LIMIT_PLANNING"),
+    )
+    export_limits(
+        code_model,
+        env.get("RPM_LIMIT_CODE"),
+        env.get("RPD_LIMIT_CODE"),
+        env.get("TPM_LIMIT_CODE"),
+    )
 
     from metagpt.config2 import Config
 
@@ -106,6 +137,7 @@ def main():
         for r in roles:
             print(f"  {r.__class__.__name__:16} → {r.config.llm.model}")
         print(f"n_round: {args.n_round}, tests: {'off' if args.no_tests else 'on'}")
+        print(f"run_id: {run_id}")
         return
 
     import asyncio
