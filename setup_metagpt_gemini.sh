@@ -201,6 +201,8 @@ llm:
   api_key: "$GEMINI_API_KEY"
   model: "$GEMINI_MODEL"
   temperature: $TEMPERATURE
+  stream: false                   # POVINNÉ: streamovaná odpověď nemá usage — bez
+                                  # toho throttler nic nezaloguje (tokeny, runtime)
 EOF
 chmod 600 "$CFG"
 

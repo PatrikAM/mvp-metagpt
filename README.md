@@ -11,7 +11,8 @@ LLM requests so parallel MetaGPT roles don't blow your rate limits.
 | `setup_metagpt_gemini.sh` | The whole install/update pipeline (idempotent — safe to rerun) |
 | `metagpt_gemini.env` | **Your configuration** — model, rate limits, API key. Edit this, not the script. **Git-ignored** (holds the key) |
 | `metagpt_gemini.env.example` | Template of the env file for new machines — copy to `metagpt_gemini.env` and fill in |
-| `gemini_throttle.py` | Source of the RPM throttler; `setup_metagpt_gemini.sh` installs it into the venv |
+| `gemini_throttle.py` | Source of the RPM/throttle + usage logger; `setup_metagpt_gemini.sh` installs it into the venv |
+| `run_team.py` | Runs the MetaGPT software-company team with per-role models (planning vs code) and per-model limits; auto-sets `GEMINI_RUN_ID` |
 | `.gitignore` | Keeps secrets (`metagpt_gemini.env`, `*.env.bak`), `.venv/`, and MetaGPT run artifacts (`workspace/`, `metagpt/`, `meta/`, logs) out of version control |
 
 Artifacts created by the script (not in this repo):
@@ -44,8 +45,17 @@ never edit the script itself to change behavior.
 | `TPM_LIMIT` | Tokens per minute quota, shown in AI Studio. Enforced per model as the fallback — the throttler warns on stderr when the current minute exceeds it | `250000` |
 | `TEMPERATURE` | LLM sampling temperature written into `config2.yaml`. `0` = deterministic, higher = more creative. For code generation keep it low. Validated by the script: number in `0.0–2.0` | `0.2` |
 | `GEM_BASE` | Gemini's OpenAI-compatible endpoint (must keep the trailing-slash style; the script appends `models` etc. safely) | `"https://generativelanguage.googleapis.com/v1beta/openai/"` |
-| `VENV` | Where the virtualenv is created. Relative name resolves inside the script's directory | `"$SCRIPT_DIR/.venv"` |
+| `VENV` | Where the virtualenv is created. Relative name resolves inside the script's directory; if the key is missing the script defaults to `$HOME/.venvs/metagpt` | `"$SCRIPT_DIR/.venv"` |
 | `CFG_DIR` | Where the MetaGPT config `config2.yaml` is written. Fall back: script defaults to `$HOME/.metagpt` if the key is missing | `"$HOME/.metagpt"` |
+
+Role-routing keys (`GEMINI_MODEL_PLANNING`, `GEMINI_MODEL_CODE`, `RPM_LIMIT_PLANNING/CODE`,
+`RPD_LIMIT_PLANNING/CODE`, `TPM_LIMIT_PLANNING/CODE`) live in this file too — see
+*Role-based model routing* below.
+
+Runtime environment overrides (no file edit needed): `GEMINI_RPM` / `GEMINI_RPD` /
+`GEMINI_TPM` (global limits for one run), `GEMINI_<LIMIT>_<MODEL>` (per-model),
+`GEMINI_RUN_ID` (run identifier for the usage log), `GEMINI_USAGE_LOG` (path of the
+usage log, default `~/.metagpt/gemini_usage.jsonl`).
 
 Notes:
 
@@ -98,9 +108,11 @@ The script:
      from its own metadata, installed in chunks of 10 to avoid pip's `resolution-too-deep`,
      plus compatibility pins (`click==8.1.8`, `httpx==0.27.2`)
    - removes the harmful PyPI `dataclasses==0.6` backport if it got pulled in
-4. Reads `metagpt_gemini.env`, asks for the API key (hidden input) if the file doesn't hold one
-5. Validates the key **and the model name** against the live API (`GET <GEM_BASE>/models`);
-   prints the exact API error and stops on invalid keys
+4. Reads `metagpt_gemini.env`, asks for the API key (hidden input) if the file doesn't hold one;
+   validates all `RPM_LIMIT*` / `RPD_LIMIT*` / `TPM_LIMIT*` keys (global and per-group) as
+   non-negative numbers and dies on a bad value
+5. Validates the key **and all model names** (default + planning + code groups) against the
+   live API (`GET <GEM_BASE>/models`); prints the exact API error and stops on invalid keys
 6. Writes `~/.metagpt/config2.yaml` (api_type `openai` + Gemini's OpenAI-compatible
    endpoint) — a timestamped backup of the previous config is kept
 7. Installs the RPM throttle into the venv and patches the `metagpt` launcher to load it
@@ -169,9 +181,11 @@ resolution: `GEMINI_RPD_<MODEL>` / `GEMINI_TPM_<MODEL>` env > global `RPD_LIMIT`
 
 Notes: MetaGPT's own `$` cost figures from `CostManager` show `$0.00` for current
 Gemini models (its price table only knows 1.x models) — token counts are still
-tracked there and here; spend in dollars is visible in Google AI Studio. Streamed
-responses carry no usage data, so with `stream: true` in the config those calls are
-throttled but not counted in this log.
+tracked there and here; spend in dollars is visible in Google AI Studio. The setup
+writes `stream: false` into `config2.yaml` on purpose: MetaGPT defaults to
+`stream: true`, and a streamed response carries no usage data — those calls are
+throttled but never land in this log (this is exactly why the 2026-12-04 run has no
+records). If you re-enable streaming, expect an empty log.
 
 ## Run
 
@@ -214,8 +228,10 @@ the gap by the model of each call, and tracks daily/minute token budgets per mod
 | `TPM_LIMIT_CODE` | TPM for the code group's model |
 
 Other flags: `--n-round N`, `--investment X`, `--no-tests` (drop the QaEngineer),
-`--dry-run` (print the role→model mapping and exit — no LLM calls, good for checking
-the config). Any per-model limit can also be overridden without the env file, e.g.
+`--dry-run` (print the role→model mapping, `run_id` and exit — no LLM calls, good for
+checking the config), `--run-id ID` (custom usage-log identifier; default is
+`<slug-of-the-idea>-<timestamp>`). Any per-model limit can also be overridden without
+the env file, e.g.
 `GEMINI_RPM_GEMINI_3_5_FLASH=10 GEMINI_RPD_GEMINI_3_5_FLASH=50 python run_team.py ...`
 (model name → uppercase, non-alphanumeric → `_`).
 
@@ -279,7 +295,9 @@ manual steps.
 4. `bash setup_metagpt_gemini.sh`
 
 Everything else (venv location, config paths, throttle defaults) derives from the env
-file; defaults are `VENV=".venv"` (project-local) and `CFG_DIR="$HOME/.metagpt"`.
+file; example values are `VENV="$SCRIPT_DIR/.venv"` (project-local) and
+`CFG_DIR="$HOME/.metagpt"` — without them the script falls back to
+`$HOME/.venvs/metagpt` and `$HOME/.metagpt`.
 
 ## Troubleshooting
 
@@ -297,6 +315,7 @@ Errors are exactly the ones this setup has already hit and handles:
 | `Secondary flag is not valid for non-boolean flag` | `typer 0.9.0` broken with `click>=8.2` | Fixed by the `click==8.1.8` pin |
 | `dataclass() got an unexpected keyword 'slots'` | PyPI `dataclasses==0.6` backport shadowing the stdlib on py3.10+ | Fixed; the script uninstalls it automatically |
 | `metagpt: permission denied` | Launcher lost its exec bit (should not happen anymore) | `chmod 755 .venv/bin/metagpt` |
+| Nothing in `~/.metagpt/gemini_usage.jsonl` after a run | The config had `stream: true` (MetaGPT's default) — streamed responses carry no usage data | Setup now writes `stream: false`; rerun `bash setup_metagpt_gemini.sh` and check `grep stream ~/.metagpt/config2.yaml` |
 
 If the API key/model check fails, the script prints the server's verbatim error
 message and stops — read it first, it names the actual cause.
