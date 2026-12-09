@@ -60,6 +60,17 @@ def main():
         help="Identifikátor běhu do usage logu (GEMINI_RUN_ID). "
              "Výchozí: <slug z zadání>-<časová značka>",
     )
+    parser.add_argument(
+        "--workdir", default=None,
+        help="Existující adresář projektu (SLICE řezy): tým v něm pokračuje "
+             "inkrementálně (config.project_path + inc=True), adresář se nemaže. "
+             "Bez něj vznikne nový projekt v workspace/<název>.",
+    )
+    parser.add_argument(
+        "--specs", default=None,
+        help="Adresář se zmrazenými specifikacemi (user-stories.md, openAPI.yaml). "
+             "Obsah se připojí k zadání se značkami '=== <soubor> ==='.",
+    )
     args = parser.parse_args()
 
     # run_id pro usage log: čitelný slug z zadání + časová značka, aby byl
@@ -107,6 +118,36 @@ def main():
     cfg_code = copy.deepcopy(base_cfg)
     cfg_code.llm.model = code_model
 
+    # MetaGPT default max_token=4096 usekává JSON s kódovými diffy (WriteCodePlanAndChange)
+    # a běh pak padá na RetryError — zvýšit výstupní rozpočet pro obě skupiny.
+    for cfg in (cfg_planning, cfg_code):
+        cfg.llm.max_token = 16384
+
+    # Resume existujícího projektu (SLICE řezy): project_path implikuje inc=True,
+    # takže PrepareDocuments adresář nesmaže a WritePRD aktualizuje PRD inkrementálně.
+    if args.workdir:
+        wd = os.path.abspath(os.path.expanduser(args.workdir))
+        # První řez začíná v prázdném adresáři — vytvořit, nebladovat.
+        os.makedirs(wd, exist_ok=True)
+        for cfg in (cfg_planning, cfg_code):
+            cfg.project_path = wd
+            cfg.project_name = os.path.basename(wd)
+            # Validator (check_project_path) se při přiřazení po konstrukci nespustí,
+            # inc je proto nutno nastavit explicitně — bez něj by _init_repo adresář smazal.
+            cfg.inc = True
+
+    # Zmrazené specifikace připojit ke zadání (role čtou jen obsah promptu, ne soubory)
+    idea = args.idea
+    if args.specs:
+        parts = [idea]
+        for fname in ("user-stories.md", "openAPI.yaml"):
+            spec_path = os.path.join(args.specs, fname)
+            if not os.path.isfile(spec_path):
+                sys.exit(f"--specs: chybí soubor {spec_path}")
+            with open(spec_path, encoding="utf-8") as f:
+                parts.append(f"\n\n=== {fname} ===\n\n{f.read()}")
+        idea = "".join(parts)
+
     from metagpt.roles.architect import Architect
     from metagpt.roles.engineer import Engineer
     from metagpt.roles.product_manager import ProductManager
@@ -128,6 +169,15 @@ def main():
         qa.config = cfg_planning
         roles.append(qa)
 
+    # Role konstrukce si pri __init__ cachne LLM z globalni konfigurace; nastaveni
+    # r.config vraci z cache starou instanci. Je nutne cache vynulovat, aby se
+    # LLM vytvorila z role-specific configu (jinak jede vse na vychozim modelu).
+    for r in roles:
+        r.set_llm(None, override=True)
+        assert r.llm.config.model == r.config.llm.model, (
+            f"{r.__class__.__name__}: model {r.llm.config.model} != {r.config.llm.model}"
+        )
+
     company = Team()
     company.hire(roles)
     company.invest(args.investment)
@@ -138,11 +188,15 @@ def main():
             print(f"  {r.__class__.__name__:16} → {r.config.llm.model}")
         print(f"n_round: {args.n_round}, tests: {'off' if args.no_tests else 'on'}")
         print(f"run_id: {run_id}")
+        if args.workdir:
+            print(f"workdir: {args.workdir} (resume/inc)")
+        if args.specs:
+            print(f"specs: {args.specs}")
         return
 
     import asyncio
 
-    company.run_project(args.idea)
+    company.run_project(idea)
     asyncio.run(company.run(n_round=args.n_round))
 
 
