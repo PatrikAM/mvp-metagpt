@@ -246,6 +246,19 @@ def _wrap(target):
                 pause_total += penalty
                 n_pauses += 1
                 await asyncio.sleep(penalty)
+            except (openai.InternalServerError, openai.APIConnectionError) as exc:
+                # 500/502/503/529 "high demand" a síťové chyby: stejná ochrana
+                # jako u 429 — backoff a posun slotů, jinak běh spadne uprostřed
+                # zápisu kódu a MetaGPT zůstane s rozbitou kódovou základnou.
+                last_exc = exc
+                penalty = min(90.0, 4.0 * (2 ** attempt))
+                async with _lock:
+                    _next_slot = max(_next_slot, time.monotonic() + penalty)
+                pause_total += penalty
+                n_pauses += 1
+                _warn(f"Model {model}: serverová chyba ({getattr(exc, 'status_code', 'conn')}), "
+                      f"opakuji za {penalty:.0f} s (pokus {attempt + 1}/8).")
+                await asyncio.sleep(penalty)
         raise last_exc
 
     _throttled.__wrapped__ = target
