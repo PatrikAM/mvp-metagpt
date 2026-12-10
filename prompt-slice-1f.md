@@ -55,21 +55,23 @@ POST /api/v1/auth/logout
 GET  /api/v1/auth/me
 ```
 
-Přesně těchto 8. Žádný další endpoint (žádné `/auth/skautis/mock-users`, žádné `/auth/skautis/login`, žádné `/auth/skautis/logout` — tyto tvary jsou ZAKÁZANÉ, byly zamítnuty v předchozím řízení).
+Přesně těchto 8. Žádný další endpoint. ZAKÁZANÉ tvary (zamítnuty v předchozích řízeních): `/auth/skautis/mock-users`, `/auth/skautis/login`, `/auth/skautis/logout`, **`/test-tools/*` (testovací endpointy jsou VŽDY pod `/test/`, nikdy pod `/test-tools/`)**. Endpoint `POST /api/v1/test/login-as` MUSÍ existovat (tělo: `{ personId: uuid }`, vytvoří session pro testovací osobu, jen při APP_ENV=test) — jeho absence znamená automatické zamítnutí.
 
 ## B. Povinné soubory, které MUSÍ existovat ve finálním repozitáři (Engineer je vytvoří, PM je vylistuje v Requirement Pool jako P0):
 
 ```
 docker-compose.yml                 (services: backend 8080, frontend 3000, db PostgreSQL 16+)
-backend/Dockerfile
-frontend/Dockerfile
+Dockerfile.backend                 (v kořenu projektu)
+Dockerfile.frontend                (v kořenu projektu)
 backend/app/seed.py nebo ekvivalent  (seed: výchozí akce UUID 11111111-1111-4111-8111-111111111111, mock osoby skautISu)
+requirements.txt                   (V KOŘENU PROJEKTU skaut_registrace_mvp/, KOMPLETNÍ, viz sekce C)
+frontend/package.json              (POVINNÝ: Vite + React 18 + TypeScript + axios/fetch, scripts dev/build/test — bez něj nelze frontend zbuildit a docker compose up --build SELŽE — v předchozím řízení zamítnuto)
+frontend/index.html
+frontend/vite.config.ts
 docs/README.md                     (spuštění docker compose up --build, spuštění testů)
 docs/ARCHITECTURE.md
 docs/ADR.md                        (ADR-001 skautIS simulace, ADR-002 struktura repa, ADR-003 UUID)
 docs/RTM.md                        (US-F1.1, US-F1.2 → soubory backendu/frontendu/testů)
-backend/requirements.txt           (KOMPLETNÍ, viz sekce C)
-frontend/package.json
 ```
 
 ## C. `requirements.txt` musí obsahovat PŘESNĚ tyto balíčky (bez nich testy nespustíš — v předchozím řízení zamítnuto):
@@ -91,7 +93,9 @@ Konfigurace pytest: `asyncio_mode = auto` v `pytest.ini`/`pyproject.toml` (async
 
 ## D. Testy
 
-- Běh: `python -m pytest backend/tests/ -q` z kořene repozitáře, musí skončit kódem 0, ŽÁDNÝ test nesmí zavísat (hang). Nepoužívej blokující volání v async kontextu; in-memory SQLite + `httpx.AsyncClient(ASGITransport)`.
+- **Testy NIKDY nepoužívají PostgreSQL ani psycopg2** — výhradně in-memory SQLite přes `sqlite+aiosqlite:///:memory:` a dependency override `get_db` (v předchozím řízení zamítnuto: testy padaly na psycopg2 bez běžící DB). PostgreSQL jen v docker-compose pro produkční/provozní běh.
+- Běh: `python -m pytest backend/tests/ -q` z kořene repozitáře `skaut_registrace_mvp/`, musí skončit kódem 0, ŽÁDNÝ test nesmí zavísat (hang). Nepoužívej blokující volání v async kontextu; `httpx.AsyncClient(ASGITransport)`.
+- `requirements.txt` v kořenu projektu musí obsahovat vše potřebné včetně `aiosqlite`, `greenlet`, `pytest-asyncio`; konfigurace `asyncio_mode = auto` v `pytest.ini`/`pyproject.toml`.
 - Minimální pokrytí: health, reset, login-as, bulk-users, persons, login OK, login 401, logout, me bez tokenu 401.
 
 ## E. Schválený plán (Requirement Pool — přepiš 1:1 do PRD)
