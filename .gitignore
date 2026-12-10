@@ -18,6 +18,8 @@ dist/
 
 # --- MetaGPT run artifacts (vznikají v cwd při generování) ---
 workspace/
+!workspace/skaut_registrace_mvp/skaut_registrace_mvp
+workspace/skaut_registrace_mvp/skaut_registrace_mvp/.venv
 metagpt/
 meta/
 *.log
