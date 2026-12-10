@@ -47,7 +47,7 @@ def load_env(path):
 
 def main():
     parser = argparse.ArgumentParser(description="MetaGPT team s modelem dle role")
-    parser.add_argument("idea", help="Zadání projektu")
+    parser.add_argument("idea", nargs="?", default=None, help="Zadání projektu (nebo --idea-file)")
     parser.add_argument("--n-round", type=int, default=5)
     parser.add_argument("--investment", type=float, default=3.0)
     parser.add_argument("--no-tests", action="store_true", help="Vynechat QaEngineer")
@@ -71,14 +71,25 @@ def main():
         help="Adresář se zmrazenými specifikacemi (user-stories.md, openAPI.yaml). "
              "Obsah se připojí k zadání se značkami '=== <soubor> ==='.",
     )
+    parser.add_argument(
+        "--idea-file", default=None,
+        help="Soubor se zadáním (místo pozičního argumentu). Čte se přímo v Pythonu — "
+             "zásadní: předávání přes \"$(cat soubor)\" v shellu ničí obsah — backticky "
+             "v promptu shell vykoná jako command substitution a prompt dorazí oklestný.",
+    )
     args = parser.parse_args()
+
+    idea = args.idea
+    if args.idea_file:
+        with open(args.idea_file, encoding="utf-8") as f:
+            idea = f.read()
 
     # run_id pro usage log: čitelný slug z zadání + časová značka, aby byl
     # každý běh v ~/.metagpt/gemini_usage.jsonl jednoznačně dohledatelný
     if args.run_id:
         run_id = args.run_id
     else:
-        slug = re.sub(r"[^a-zA-Z0-9]+", "-", args.idea).strip("-").lower()[:40]
+        slug = re.sub(r"[^a-zA-Z0-9]+", "-", idea or "").strip("-").lower()[:40]
         run_id = f"{slug or 'run'}-{datetime.datetime.now().strftime('%Y%m%d-%H%M%S')}"
     os.environ["GEMINI_RUN_ID"] = run_id
 
@@ -137,7 +148,6 @@ def main():
             cfg.inc = True
 
     # Zmrazené specifikace připojit ke zadání (role čtou jen obsah promptu, ne soubory)
-    idea = args.idea
     if args.specs:
         parts = [idea]
         for fname in ("user-stories.md", "openAPI.yaml"):
