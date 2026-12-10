@@ -177,6 +177,11 @@ def main():
         assert r.llm.config.model == r.config.llm.model, (
             f"{r.__class__.__name__}: model {r.llm.config.model} != {r.config.llm.model}"
         )
+        # Akce role si take cachnou LLM pri __init__ role (z base configu) a
+        # _init_action je s override=False nepredefinuje — bez tohoto dobehly
+        # planning volani (PRD/design/task, ~25k tokenu) na code modelu.
+        for a in r.actions:
+            a.set_llm(r.llm, override=True)
 
     company = Team()
     company.hire(roles)

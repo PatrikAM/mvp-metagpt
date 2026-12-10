@@ -34,6 +34,48 @@ DEFAULT_TPM = __TPM_LIMIT__
 _lock = asyncio.Lock()
 _next_slot = 0.0
 
+# ---------- posuvné okénko RPM (přetrvává i mezi běhy přes stavový soubor) ----------
+
+def _state_path() -> str:
+    return os.environ.get(
+        "GEMINI_THROTTLE_STATE",
+        os.path.join(os.path.expanduser("~"), ".metagpt", "gemini_throttle_state.json"),
+    )
+
+
+def _rpm_margin() -> float:
+    """Bezpečnostní rezerva RPM limitu (default 0.8 = jedeme na 80 % limitu),
+    ať nekrajujeme přesně na hraně, kde nás Google hned pošle do 429."""
+    try:
+        return float(os.environ.get("GEMINI_RPM_MARGIN", "0.8"))
+    except ValueError:
+        return 0.8
+
+
+def _load_starts() -> dict:
+    try:
+        with open(_state_path(), "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data.get("starts", {}) if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_starts(starts: dict) -> None:
+    try:
+        os.makedirs(os.path.dirname(_state_path()), exist_ok=True)
+        with open(_state_path(), "w", encoding="utf-8") as f:
+            json.dump({"starts": starts}, f)
+    except OSError:
+        pass
+
+
+# model → [wall-clock časy zahájení requestů za posledních ~60 s]
+# Načtené ze souboru: i po restartu procesu respektuje okénko, které Google
+# stále pamatuje (jinak nový běh ihned vystřelí dávku a dostane 429).
+_starts = {m: [t for t in ts if time.time() - t < 300]
+           for m, ts in _load_starts().items()}
+
 
 def _num(name_env: str, default) -> float:
     try:
@@ -216,11 +258,14 @@ def _wrap(target):
         pause_total = 0.0   # celkové čekání kvůli throttle slotům + 429 backoffu
         n_pauses = 0        # počet čekání > 0
         for attempt in range(8):
-            # zařadit se do fronty a rezervovat si další slot
+            # zařadit se do fronty: kombinace minimální mezery mezi requesty
+            # (_next_slot) a posuvného 60 s okénka s rezervou (_window_wait).
             async with _lock:
                 now = time.monotonic()
-                wait = max(0.0, _next_slot - now)
+                now_wall = time.time()
+                wait = max(0.0, _next_slot - now, _window_wait(model, now_wall))
                 _next_slot = now + wait + gap
+                _record_start(model, now_wall + wait)
             if wait > 0:
                 pause_total += wait
                 n_pauses += 1
@@ -263,6 +308,31 @@ def _wrap(target):
 
     _throttled.__wrapped__ = target
     return _throttled
+
+
+def _window_wait(model: str, now: float) -> float:
+    """Kolik sekund počkat, aby počet requestů modelu v posuvném 60 s okénku
+    nepřesáhl allow = floor(RPM * margin). Vrátí 0.0, pokud lze poslat hned.
+    Volat pod _lock. Časy zahájení (i neúspěšných pokusů) se zapisují do
+    _starts a persistují, takže limity drží i napříč restarty procesu."""
+    rpm = _rpm_for_model(model)
+    if rpm <= 0:
+        return 0.0
+    allow = max(1, int(rpm * _rpm_margin()))
+    # lokální kopie v rámci okénka — _starts[model] nepřepisovat, historii
+    # si drží _record_start (trim 300 s) kvůli persistenci mezi restarty
+    starts = [t for t in _starts.get(model, []) if now - t < 60.0]
+    if len(starts) < allow:
+        return 0.0
+    # Poslední povolený start v okénku: starts[-allow]. Nový request smíme
+    # poslat nejdřív 60 s po něm (až vypadne z Google okénka).
+    return max(0.0, starts[len(starts) - allow] + 60.0 - now)
+
+
+def _record_start(model: str, at: float) -> None:
+    _starts.setdefault(model, []).append(at)
+    _starts[model] = [t for t in _starts[model] if at - t < 300.0]
+    _save_starts(_starts)
 
 
 def apply() -> None:
