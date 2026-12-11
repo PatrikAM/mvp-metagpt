@@ -25,6 +25,7 @@ meta/
 *.log
 licenses/
 
+.venv-gate/
 # --- IDE / OS ---
 .idea/
 .vscode/
