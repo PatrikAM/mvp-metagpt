@@ -32,3 +32,4 @@ licenses/
 .DS_Store
 Thumbs.db
 logs/
+acceptance-tests/
